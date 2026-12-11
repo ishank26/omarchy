@@ -400,9 +400,13 @@ function descriptionTextMatches(query, text) {
   return true
 }
 
-function matchesQuery(entry, query, visible) {
-  if (!entry || entry.id === "root") return false
-  if (!visible) return false
+// True when every term of the query appears literally somewhere in the row: in
+// its name (label, leaf id, aliases, search terms) or as a whole word of its
+// description. The fields are searched separately on purpose -- "roof invoice"
+// is a literal hit on a row labeled "Roof" that describes an invoice, and what
+// the user really typed outranks any guess at a typo.
+function termsMatchLiteral(entry, query) {
+  if (!entry) return false
 
   var nameText = nameSearchText(entry)
   var descriptionText = String(entry.description || "").toLowerCase()
@@ -414,8 +418,147 @@ function matchesQuery(entry, query, visible) {
     if (termInSearchWords(terms[i], descriptionText)) continue
     return false
   }
-
   return true
+}
+
+function matchesQuery(entry, query, visible) {
+  if (!entry || entry.id === "root") return false
+  if (!visible) return false
+
+  if (termsMatchLiteral(entry, query)) return true
+  return fuzzyMatchKind(entry, query) !== ""
+}
+
+// Scores for the typo-tolerant tiers. `searchScore` sorts on a lower number
+// first, and its literal tiers are 0 (label), 2 (exact), 5, 10, 12, 30, 40,
+// 60 (every term in the description) and 65 (the terms split across the name
+// and the description). Both guesses sit above every one of them: 67 for a
+// corrected spelling, 70 for a mere subsequence. A real match is therefore
+// never displaced by a guess, even after the app and importance shifts below
+// (67 - 5 - 1 is still above 65), and a corrected spelling beats a subsequence.
+var MULTI_FIELD_LITERAL_SCORE = 65
+var FUZZY_TYPO_SCORE = 67
+var FUZZY_SUBSEQUENCE_SCORE = 70
+
+// ---------------------------------------------------------- shared fuzzy core
+//
+// The same text lives in shell/services/AppSearch.js. QML loads each file as a
+// JS library of its own and neither can import the other, so the core is
+// duplicated rather than shared: test/shell.d/menu-typo-test.sh extracts both
+// blocks and fails the moment they stop being identical.
+// BEGIN SHARED FUZZY CORE
+// Bounded Levenshtein: how many single-character edits (insert, delete,
+// substitute) turn `a` into `b`, or `max + 1` once that many is exceeded. The
+// early exit keeps a whole-list scan cheap, and the length check is what stops
+// a short word from "matching" an unrelated long one.
+function boundedDistance(a, b, max) {
+  var left = String(a || "")
+  var right = String(b || "")
+  if (left === right) return 0
+  if (left.length > right.length) { var swap = left; left = right; right = swap }
+  if (right.length - left.length > max) return max + 1
+  if (left.length === 0) return right.length
+
+  var previous = []
+  var current = []
+  var i, j
+  for (j = 0; j <= right.length; j++) previous[j] = j
+
+  for (i = 1; i <= left.length; i++) {
+    current[0] = i
+    var best = current[0]
+    for (j = 1; j <= right.length; j++) {
+      var cost = left.charAt(i - 1) === right.charAt(j - 1) ? 0 : 1
+      current[j] = Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + cost)
+      if (current[j] < best) best = current[j]
+    }
+    // Every later row can only be this bad or worse, so give up now.
+    if (best > max) return max + 1
+    var row = previous
+    previous = current
+    current = row
+  }
+
+  return previous[right.length]
+}
+
+// How many edits a term of this length may be off by. Two for a long word
+// ("setings" -> settings is one, but real typos on long words are often two),
+// one for a short one, where two edits would match half the list.
+function typoBudget(term) {
+  var length = String(term || "").length
+  if (length < 3) return 0
+  return length >= 7 ? 2 : 1
+}
+
+// "firefx" for firefox, "setings" for settings: the term is a near miss of a
+// single word, sharing its first letter so an interior edit cannot turn one
+// word into a different one that starts elsewhere.
+function typoMatchesText(term, text) {
+  var budget = typoBudget(term)
+  if (!budget) return false
+
+  var words = String(text || "").toLowerCase().split(/\s+/)
+  for (var i = 0; i < words.length; i++) {
+    var word = words[i]
+    if (!word || word.length < 3) continue
+    if (word.charAt(0) !== term.charAt(0)) continue
+    if (Math.abs(word.length - term.length) > budget) continue
+    if (boundedDistance(term, word, budget) <= budget) return true
+  }
+  return false
+}
+
+// The weaker guess: the term's letters appear in order from the start of a word
+// ("ffx" -> Firefox), or start successive words as an acronym does ("vsc" ->
+// Visual Studio Code). Anchoring on a word start is what keeps "roof" out of
+// "Microsoft", where the letters merely happen to sit in order mid-word, and
+// the in-word match has to run to the end of that word so a stray letter
+// sequence cannot claim half of it.
+function subsequenceMatchesText(term, text) {
+  if (term.length < 3) return false
+
+  var words = String(text || "").toLowerCase().split(/\s+/)
+  var acronym = ""
+  for (var i = 0; i < words.length; i++) {
+    var word = words[i]
+    if (!word) continue
+    acronym += word.charAt(0)
+
+    if (word.length < term.length || word.charAt(0) !== term.charAt(0)) continue
+    var at = 0
+    var matched = 1
+    for (var j = 1; j < term.length; j++) {
+      at = word.indexOf(term.charAt(j), at + 1)
+      if (at < 0) break
+      matched += 1
+    }
+    if (matched === term.length && at >= word.length - 2) return true
+  }
+
+  return acronym.indexOf(term) >= 0
+}
+// END SHARED FUZZY CORE
+
+function fuzzyMatchKind(entry, query) {
+  if (!entry) return ""
+
+  var needle = String(query || "").toLowerCase().trim()
+  if (!needle || needle.indexOf("\"") >= 0) return ""
+
+  var terms = needle.split(/\s+/)
+  var text = nameSearchText(entry)
+  var kind = "typo"
+
+  for (var i = 0; i < terms.length; i++) {
+    var term = terms[i]
+    if (!term) continue
+    if (typoMatchesText(term, text)) continue
+    if (!subsequenceMatchesText(term, text)) return ""
+    kind = "subsequence"
+  }
+
+  return kind
 }
 
 function searchScore(items, entry, query) {
@@ -437,6 +580,18 @@ function searchScore(items, entry, query) {
   else if (label.indexOf(needle) >= 0) score = 30
   else if (nameText.indexOf(needle) >= 0) score = 40
   else if (descriptionTextMatches(needle, descriptionText)) score = 60
+  // "Roof" in the label and "invoice" in the description: every term is a
+  // literal hit, just not in the same field. This tier is above the whole
+  // phrase-in-description one and below both guesses, so a row the user spelled
+  // out never loses to a row that merely looks like what they typed.
+  else if (termsMatchLiteral(entry, needle)) score = MULTI_FIELD_LITERAL_SCORE
+  else {
+    // No literal tier matched, so this row is here on a guess. Both tiers stay
+    // above every literal one.
+    var guessed = fuzzyMatchKind(entry, needle)
+    if (guessed === "typo") score = FUZZY_TYPO_SCORE
+    else if (guessed === "subsequence") score = FUZZY_SUBSEQUENCE_SCORE
+  }
 
   // App rows sort after all menu items, so they lose the tiebreak below to an
   // equal match. Outrank those, but stay inside the tier so better ones win.
@@ -781,6 +936,11 @@ function applyTranslations(items, catalog) {
 if (typeof module !== "undefined") {
   module.exports = {
     summonAction: summonAction,
+    boundedDistance: boundedDistance,
+    fuzzyMatchKind: fuzzyMatchKind,
+    termsMatchLiteral: termsMatchLiteral,
+    subsequenceMatchesText: subsequenceMatchesText,
+    typoMatchesText: typoMatchesText,
     guardReaders: GUARD_READERS,
     guardScript: guardScript,
     stripJsonc: stripJsonc,

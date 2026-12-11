@@ -74,4 +74,22 @@ assertEqual(acronymMatches[0], 'Google Contacts', 'short acronym matching still 
 
 const directMatches = search.sortedEntries(entries, 'obs').map(row => search.entryName(row.entry))
 assertEqual(directMatches[0], 'OBS Studio', 'direct app-name matching still works')
+
+// A query spread across an entry's name and its comment is still a literal
+// match, and it stays above the row that is only a typo away from what was
+// typed -- the same ranking the menu applies, in the launcher's own list.
+const splitFields = [
+  { name: 'Roof', comment: 'Every invoice we raise', id: 'roof.desktop' },
+  { name: 'Roofs Invoce', comment: 'roofing', id: 'roofs-invoce.desktop' }
+]
+const splitHits = search.sortedEntries(splitFields, 'roof invoice').map(row => search.entryName(row.entry))
+assertEqual(splitHits[0], 'Roof', 'a multi-field literal app match outranks the typo it looks like:', JSON.stringify(splitHits))
+assert(splitHits.indexOf('Roofs Invoce') > 0, 'the typo is still offered, below the literal hit')
+
+// The loose subsequence stays tight: the letters of "roof" sit in order inside
+// "microsoft", mid-word, which is not a match for either list.
+assert(search.fuzzyScore({ name: 'Microsoft', id: 'microsoft.desktop' }, 'roof') < 0,
+  'a mid-word letter run is not a typo or subsequence match')
+assert(search.fuzzyScore({ name: 'Firefox', id: 'firefox.desktop' }, 'ffx') > 0,
+  'a word-start abbreviation is still found')
 JS
