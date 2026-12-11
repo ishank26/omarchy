@@ -107,6 +107,8 @@ Item {
   property int heldModifiers: 0
   property int requestSerial: 0
   property int applySerial: 0
+  // The sum the query works out to, shown as the top row while it stands.
+  property string calcResult: ""
   property var items: ({})
   property var itemOrder: []
   property var navStack: []
@@ -191,6 +193,14 @@ Item {
     }
 
     Util.execDetached(command)
+  }
+
+  // wl-copy takes the value as one argv element, so nothing in it can become a
+  // second command and no shell is ever started for a copy.
+  function copyText(value) {
+    var text = String(value || "")
+    if (!text) return
+    Quickshell.execDetached(["wl-copy", "--type", "text/plain", "--", text])
   }
 
   function isSnapshotRow(itemId) {
@@ -647,6 +657,45 @@ Item {
     return MenuModel.displayRow(root.items, root.itemOrder, root.checkedResults, root.disabledResults, entry, detail, score, section)
   }
 
+  // The top row of a summed query: the answer Enter puts on the clipboard,
+  // above the menu's own rows and never anything to open.
+  function calcRow() {
+    return {
+      itemId: "calc.0",
+      disabled: false,
+      kind: "calc",
+      icon: "",
+      iconFont: "",
+      appIcon: "",
+      appId: "",
+      label: "= " + root.calcResult,
+      target: "",
+      detail: Commons.I18n.t("menu.calcCopy"),
+      path: "",
+      childCount: 0,
+      action: "",
+      provider: "",
+      score: 0,
+      section: ""
+    }
+  }
+
+  // The row holding the cursor, or null when nothing does.
+  function focusedRow() {
+    if (root.dmenuActive || !root.cursorActive) return null
+    if (root.selectedIndex < 0 || root.selectedIndex >= root.displayRows.length) return null
+    return root.displayRows[root.selectedIndex]
+  }
+
+  // Ctrl+Shift+C on whatever holds the cursor: the sum on the calculator's own
+  // row, and nothing anywhere else.
+  function copyRowText(row) {
+    if (!row || row.kind !== "calc") return false
+    root.copyText(root.calcResult)
+    root.cancel()
+    return true
+  }
+
   function rowSelectable(index) {
     if (index < 0 || index >= displayModel.count) return false
     return !displayModel.get(index).disabled
@@ -798,6 +847,11 @@ Item {
         for (var d = 0; d < drilldownRows.length; d++) drilldownRows[d].section = "drilldown"
       }
       rows = currentRows.concat(drilldownRows)
+
+      // The sum the query works out to sits above the menu's own answers, so
+      // the answer is the first thing Enter reaches.
+      root.calcResult = MenuModel.evaluateCalc(query)
+      if (root.calcResult !== "") rows.unshift(root.calcRow())
     } else {
       // A Alt stand-in shows in place of its row, never beside it.
       var altVariants = MenuModel.altVariantIds(root.items, root.itemOrder)
@@ -955,6 +1009,14 @@ Item {
     if (!root.rowSelectable(index)) return
 
     var row = displayModel.get(index)
+    // The top row of a summed query: Enter puts the answer on the clipboard.
+    if (row.kind === "calc") {
+      applySerial = requestSerial
+      opened = false
+      filterText = ""
+      root.copyText(root.calcResult)
+      return
+    }
     if (row.kind === "menu" || row.kind === "link") {
       root.setActiveMenu(row.target || row.itemId, true, fromPointer)
     } else if (row.kind === "app") {
@@ -1560,6 +1622,9 @@ Item {
             if (root.filterText) root.setFilter("")
             else root.cancel()
             event.accepted = true
+          } else if (event.key === Qt.Key_C && (event.modifiers & Qt.ControlModifier) && (event.modifiers & Qt.ShiftModifier)) {
+            // Copy the sum the calculator's row stands for.
+            if (root.copyRowText(root.focusedRow())) event.accepted = true
           } else if (Util.editsFilter(event, root.filterText)) {
             root.setFilter(Util.editedFilter(event, root.filterText))
             event.accepted = true

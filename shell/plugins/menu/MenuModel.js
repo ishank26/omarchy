@@ -933,9 +933,169 @@ function applyTranslations(items, catalog) {
   return out
 }
 
+// ------------------------------------------------------------------ calc
+//
+// The launcher answers arithmetic in the search line, so "12+7*3" offers
+// "= 33" before the user finishes typing. This is a small recursive-descent
+// parser over a token list, never `eval()` or `Function()`: the query is a
+// string the user typed, and handing it to the JS engine would run whatever it
+// contains, not just the sum it looks like. Anything the grammar does not
+// accept is not an expression, and no row is offered.
+
+function calcTokens(raw) {
+  var text = String(raw || "")
+  var tokens = []
+  var i = 0
+
+  while (i < text.length) {
+    var ch = text.charAt(i)
+    if (ch === " ") { i += 1; continue }
+    if (ch >= "0" && ch <= "9" || ch === ".") {
+      var start = i
+      var dots = 0
+      while (i < text.length) {
+        var digit = text.charAt(i)
+        if (digit === ".") {
+          dots += 1
+          if (dots > 1) return null
+        } else if (!(digit >= "0" && digit <= "9")) break
+        i += 1
+      }
+      var number = Number(text.slice(start, i))
+      if (!isFinite(number)) return null
+      tokens.push({ type: "number", value: number })
+      continue
+    }
+    if ("+-*/%^".indexOf(ch) >= 0) { tokens.push({ type: "op", value: ch }); i += 1; continue }
+    if (ch === "(" || ch === ")") { tokens.push({ type: ch, value: ch }); i += 1; continue }
+    // A letter, a quote, a comma, a semicolon: not arithmetic.
+    return null
+  }
+
+  return tokens.length > 0 ? tokens : null
+}
+
+// expr    := term (('+' | '-') term)*
+// term    := unary (('*' | '/' | '%') unary)*
+// unary   := ('-' | '+') unary | power
+// power   := primary ('^' unary)?          (right associative)
+// primary := number | '(' expr ')'
+//
+// `state.binary` counts the operators between two operands, which is how
+// "123" and "-5" (a signed number, not a sum) stay out of the result.
+function calcExpression(tokens, state) {
+  var value = calcTerm(tokens, state)
+  if (value === null) return null
+  while (tokens.length > 0 && tokens[0].type === "op" && (tokens[0].value === "+" || tokens[0].value === "-")) {
+    var op = tokens.shift().value
+    var right = calcTerm(tokens, state)
+    if (right === null) return null
+    value = op === "+" ? value + right : value - right
+    state.binary += 1
+  }
+  return value
+}
+
+function calcTerm(tokens, state) {
+  var value = calcUnary(tokens, state)
+  if (value === null) return null
+  while (tokens.length > 0 && tokens[0].type === "op" && "*/%".indexOf(tokens[0].value) >= 0) {
+    var op = tokens.shift().value
+    var right = calcUnary(tokens, state)
+    if (right === null) return null
+    if ((op === "/" || op === "%") && right === 0) return null
+    if (op === "*") value = value * right
+    else if (op === "/") value = value / right
+    else value = value % right
+    state.binary += 1
+  }
+  return value
+}
+
+function calcUnary(tokens, state) {
+  if (tokens.length > 0 && tokens[0].type === "op" && (tokens[0].value === "-" || tokens[0].value === "+")) {
+    var sign = tokens.shift().value
+    var value = calcUnary(tokens, state)
+    if (value === null) return null
+    return sign === "-" ? -value : value
+  }
+  return calcPower(tokens, state)
+}
+
+function calcPower(tokens, state) {
+  var value = calcPrimary(tokens, state)
+  if (value === null) return null
+  if (tokens.length > 0 && tokens[0].type === "op" && tokens[0].value === "^") {
+    tokens.shift()
+    var exponent = calcUnary(tokens, state)
+    if (exponent === null) return null
+    value = Math.pow(value, exponent)
+    state.binary += 1
+  }
+  return value
+}
+
+function calcPrimary(tokens, state) {
+  if (tokens.length === 0) return null
+
+  var token = tokens.shift()
+  if (token.type === "number") return token.value
+  if (token.type === "(") {
+    var value = calcExpression(tokens, state)
+    if (value === null) return null
+    if (tokens.length === 0 || tokens.shift().type !== ")") return null
+    return value
+  }
+  return null
+}
+
+// The result of `query` as the row shows it ("33"), or null when the query is
+// not an expression: a plain number, a word, a phrase, or anything malformed.
+// A value that is not a finite number (x/0, 2^1024) is not offered either.
+function evaluateCalc(query) {
+  var text = String(query || "").trim()
+  if (!text || text.length > 200) return null
+  // One operator at least, so plain numbers and negative numbers stay out.
+  if (!/[+\-*/%^]/.test(text)) return null
+  if (!/[0-9]/.test(text)) return null
+  // Quotes mean a phrase, and a phrase is not a sum.
+  if (text.indexOf("\"") >= 0) return null
+
+  var tokens = calcTokens(text)
+  if (!tokens) return null
+
+  var state = { binary: 0 }
+  var value = calcExpression(tokens, state)
+  if (value === null || tokens.length > 0) return null
+  if (!state.binary) return null
+  if (!isFinite(value)) return null
+
+  return formatCalcValue(value)
+}
+
+// How an answer is written back, in the shortest form that still says what the
+// number is.
+//
+// Doubles carry binary-float noise -- 0.1 + 0.2 is 0.30000000000000004 -- so the
+// value is first cut to the 15 significant digits where doubles actually agree,
+// which turns that sum back into 0.3 and 1480 * 1.085 into 1605.8.
+//
+// The scaling that does the cutting is the trap: multiplying by 1e10 rounds
+// 1/100000000000 (1e-11) down to 0 and overflows 10^300 to Infinity, so both
+// ends of the range used to lose numbers they could have shown. toPrecision
+// scales in decimal rather than in binary, so it keeps both, and String() then
+// writes whichever of the plain or the exponential form is shorter -- 0.3 stays
+// "0.3", 1e-11 stays "1e-11", 10^300 stays "1e+300".
+function formatCalcValue(value) {
+  if (value === 0) return "0"
+  var text = String(Number(value.toPrecision(15)))
+  return text === "-0" ? "0" : text
+}
+
 if (typeof module !== "undefined") {
   module.exports = {
     summonAction: summonAction,
+    evaluateCalc: evaluateCalc,
     boundedDistance: boundedDistance,
     fuzzyMatchKind: fuzzyMatchKind,
     termsMatchLiteral: termsMatchLiteral,
