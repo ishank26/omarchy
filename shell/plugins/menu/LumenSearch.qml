@@ -309,7 +309,7 @@ Item {
       // replacement worker rather than left half-answered -- and never more
       // than a few times, so a worker that dies on every start cannot spin.
       lumen.ensureWorker()
-      if (lumen.planFor(lumen.host.filterText, false).active) lumen.refresh(lumen.host.filterText)
+      if (lumen.planFor(lumen.host.filterText).active) lumen.refresh(lumen.host.filterText)
       else lumen.host.rebuildDisplay()
     }
   }
@@ -324,7 +324,7 @@ Item {
   // "?" or "/" first is the user asking for files rather than the menu, so it
   // is stripped before the worker sees it and the menu steps out of the way:
   // "/" is files only, "?" lets quick links through too.
-  function planFor(raw, withMenuAnswer) {
+  function planFor(raw) {
     var whole = String(raw || "").trim()
     var text = whole
     var explicit = false
@@ -336,28 +336,12 @@ Item {
     }
     if (!text) return { active: false, text: "", filesOnly: files, explicit: explicit }
     if (!explicit) {
-      if (whole.length < 3) return { active: false, text: "", filesOnly: false, explicit: false }
+      if (whole.length < 2) return { active: false, text: "", filesOnly: false, explicit: false }
       // A sum answers itself. Offering files under a spotless "= 1605.8" would
       // be noise, so the implicit search steps aside for arithmetic.
       if (typeof MenuModel.evaluateCalc === "function" && MenuModel.evaluateCalc(whole) !== null) return { active: false, text: "", filesOnly: false, explicit: false }
-      // Whether the menu already answered is a question about the rows this
-      // query produced, so it is only asked once those rows exist: before the
-      // list is rebuilt the rows on screen belong to the last query.
-      if (withMenuAnswer !== false && lumen.menuMatchCount() >= 4)
-        return { active: false, text: "", filesOnly: false, explicit: false }
     }
     return { active: true, text: text, filesOnly: files, explicit: explicit }
-  }
-
-  // How many of the rows above the divider are answers the menu found itself.
-  function menuMatchCount() {
-    var rows = lumen.host ? lumen.host.displayRows : []
-    var count = 0
-    for (var i = 0; i < rows.length; i++) {
-      if (rows[i].section === "lumen" || rows[i].kind === "calc") continue
-      count += 1
-    }
-    return count
   }
 
   function keyFor(plan) {
@@ -369,7 +353,7 @@ Item {
   // request still in flight -- belongs to a query the user has left behind, and
   // is invalidated here rather than by whichever lane happens to answer next.
   function beginQuery(raw) {
-    var plan = lumen.planFor(raw, false)
+    var plan = lumen.planFor(raw)
     lumen.filesOnly = plan.filesOnly
     if (lumen.keyFor(plan) === lumen.sentFor) return plan
 
