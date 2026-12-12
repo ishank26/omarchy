@@ -27,7 +27,7 @@ set -euo pipefail
 LUMEN_BIN=${OMARCHY_LUMEN_BIN:-lumen-search}
 # The worker owns its storage; this is the one path it documents, and
 # LUMEN_DB_PATH overrides it for a caller that keeps it elsewhere.
-LUMEN_DB=${LUMEN_DB_PATH:-${XDG_DATA_HOME:-$HOME/.local/share}/lumen/search.db}
+LUMEN_DB=${LUMEN_DB_PATH:-${XDG_DATA_HOME:-$HOME/.local/share}/lumen-search/index.sqlite}
 WATCH_UNIT=lumen-watch.service
 TOGGLE=file-search
 

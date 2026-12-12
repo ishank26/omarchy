@@ -420,8 +420,8 @@ cat >"$filesearch_home/bin/lumen-search" <<SH
 #!/bin/bash
 printf 'lumen-search %s\n' "\$*" >>"$filesearch_log"
 if [[ \${1:-} == index ]]; then
-  mkdir -p "$filesearch_home/.local/share/lumen"
-  : >"$filesearch_home/.local/share/lumen/search.db"
+  mkdir -p "$filesearch_home/.local/share/lumen-search"
+  : >"$filesearch_home/.local/share/lumen-search/index.sqlite"
 fi
 SH
 cat >"$filesearch_home/bin/systemctl" <<SH
@@ -448,7 +448,7 @@ pass "enable turns the file-search toggle on"
 
 filesearch_run build >/dev/null
 grep -qx "lumen-search index" "$filesearch_log" || fail "build runs the worker's index" "$(cat "$filesearch_log")"
-[[ -f $filesearch_home/.local/share/lumen/search.db ]] || fail "build leaves an index behind"
+[[ -f $filesearch_home/.local/share/lumen-search/index.sqlite ]] || fail "build leaves an index behind"
 pass "build builds the index"
 
 filesearch_run watch >/dev/null
@@ -459,19 +459,19 @@ pass "watch keeps the index updated"
 filesearch_run status >"$filesearch_home/status.txt"
 grep -q "file search: on" "$filesearch_home/status.txt" ||
   fail "status follows the toggle" "$(cat "$filesearch_home/status.txt")"
-grep -q "Index: .*search.db" "$filesearch_home/status.txt" ||
+grep -q "Index: .*index.sqlite" "$filesearch_home/status.txt" ||
   fail "status names the index it found" "$(cat "$filesearch_home/status.txt")"
 pass "status reports the index once there is one"
 
 # Removal is destructive, so it asks first: an answer of nothing leaves the
 # index alone.
 printf 'n\n' | filesearch_run remove-index >/dev/null 2>&1 || true
-[[ -f $filesearch_home/.local/share/lumen/search.db ]] ||
+[[ -f $filesearch_home/.local/share/lumen-search/index.sqlite ]] ||
   fail "remove-index keeps the index when the answer is no"
 pass "remove-index asks before it deletes"
 
 filesearch_run remove-index --yes >/dev/null
-[[ ! -e $filesearch_home/.local/share/lumen/search.db ]] ||
+[[ ! -e $filesearch_home/.local/share/lumen-search/index.sqlite ]] ||
   fail "remove-index deletes the index when it is told to"
 pass "remove-index deletes the index"
 
