@@ -1,0 +1,245 @@
+#!/bin/bash
+
+# omarchy:summary=Set up and inspect optional file search in the launcher
+# omarchy:args=[status|enable|disable|build|watch|folders|remove-index|setup]
+# omarchy:subcommand=status — what is indexed, when it was last scanned, and whether the watcher runs
+# omarchy:subcommand=enable — turn file search on in the launcher
+# omarchy:subcommand=disable — turn file search off in the launcher
+# omarchy:subcommand=build — build or refresh the index
+# omarchy:subcommand=watch — keep the index updated as files change
+# omarchy:subcommand=folders — list the folders that would be indexed
+# omarchy:subcommand=remove-index — delete the index and its stored excerpts
+# omarchy:subcommand=setup — walk through choosing folders, building, and watching
+# omarchy:examples=omarchy file-search status | omarchy file-search enable | omarchy file-search setup
+
+# File search is the launcher's optional Lumen section: an index of the user's
+# own files, queried over `lumen-search stdio` and shown under the menu's own
+# answers. This command is the only supported way to turn it on, build it and
+# take it away again, and it needs nothing from the launcher to run.
+#
+# The index itself belongs to lumen-search, so where it lives and what it holds
+# is the worker's business: everything here reads it rather than writes it,
+# except `build` (which is `lumen-search index`) and `remove-index` (which
+# deletes the files the worker keeps).
+
+set -euo pipefail
+
+LUMEN_BIN=${OMARCHY_LUMEN_BIN:-lumen-search}
+# The worker owns its storage; this is the one path it documents, and
+# LUMEN_DB_PATH overrides it for a caller that keeps it elsewhere.
+LUMEN_DB=${LUMEN_DB_PATH:-${XDG_DATA_HOME:-$HOME/.local/share}/lumen-search/index.sqlite}
+WATCH_UNIT=lumen-watch.service
+TOGGLE=file-search
+
+fail() {
+  printf 'omarchy-file-search: %s\n' "$*" >&2
+  exit 1
+}
+
+has_worker() {
+  command -v "$LUMEN_BIN" >/dev/null 2>&1
+}
+
+# The folders a first setup proposes: the user's own document, desktop and
+# download directories, in the language the session is set to.
+proposed_folders() {
+  local kind dir
+  for kind in DOCUMENTS DESKTOP DOWNLOAD; do
+    dir=""
+    if command -v xdg-user-dir >/dev/null 2>&1; then
+      dir=$(xdg-user-dir "$kind" 2>/dev/null || true)
+    fi
+    # xdg-user-dir answers $HOME for a directory the user has not set, which
+    # would index everything; only a directory that is really there is
+    # proposed, and only when it is not the home directory itself.
+    dir=${dir%/}
+    [[ -n $dir && $dir != "${HOME%/}" && -d $dir ]] || continue
+    printf '%s\n' "$dir"
+  done
+}
+
+db_size() {
+  [[ -f $LUMEN_DB ]] || return 0
+  du -h -- "$LUMEN_DB" 2>/dev/null | cut -f1
+}
+
+db_stamp() {
+  [[ -f $LUMEN_DB ]] || return 0
+  date -d "@$(stat -c %Y -- "$LUMEN_DB")" '+%Y-%m-%d %H:%M' 2>/dev/null || true
+}
+
+watcher_state() {
+  systemctl --user is-enabled "$WATCH_UNIT" >/dev/null 2>&1 || return 0
+  if systemctl --user is-active --quiet "$WATCH_UNIT"; then
+    printf 'running\n'
+  else
+    printf 'enabled, not running\n'
+  fi
+}
+
+# What lumen-search itself says about the index, when it has anything to say.
+# The worker owns its storage, so its own report is the authority on what it
+# holds; a worker that answers nothing here is not an error, because everything
+# above is what Omarchy can see for itself.
+worker_status() {
+  has_worker || return 0
+
+  local raw
+  raw=$("$LUMEN_BIN" status 2>/dev/null) || return 0
+  [[ -n $raw ]] || return 0
+
+  if command -v jq >/dev/null 2>&1 && jq -e . >/dev/null 2>&1 <<<"$raw"; then
+    jq -r '
+      (if .files then "Files indexed: \(.files)" else empty end),
+      (if .applications then "Applications indexed: \(.applications)" else empty end),
+      (if .model then "Embedding model: \(.model)" else empty end),
+      (if .last_scan then "Last scan: \(.last_scan | tonumber / 1000000000 | floor | strflocaltime("%Y-%m-%d %H:%M"))" else empty end),
+      (if .pending then "Waiting to be indexed: \(.pending)" else empty end)
+    ' <<<"$raw" 2>/dev/null && return 0
+  fi
+
+  printf '%s\n' "$raw"
+}
+
+cmd_status() {
+  if [[ -f $HOME/.local/state/omarchy/toggles/$TOGGLE ]]; then
+    printf 'Launcher file search: on\n'
+  else
+    printf 'Launcher file search: off (omarchy-file-search enable)\n'
+  fi
+
+  if has_worker; then
+    printf 'Worker: %s\n' "$(command -v "$LUMEN_BIN")"
+  else
+    printf 'Worker: not installed (lumen-search is not on PATH)\n'
+  fi
+
+  local report
+  report=$(worker_status)
+
+  # The worker is the authority on what it holds: it owns the storage, and a
+  # database at a path Omarchy knows about is only a guess at where it keeps it.
+  if grep -q '^Files indexed:' <<<"$report"; then
+    :
+  elif [[ -f $LUMEN_DB ]]; then
+    printf 'Index: %s (%s, last written %s)\n' "$LUMEN_DB" "$(db_size)" "$(db_stamp)"
+  else
+    printf 'Index: not built (omarchy-file-search build)\n'
+  fi
+
+  local watcher
+  watcher=$(watcher_state)
+  printf 'Watcher: %s\n' "${watcher:-off (omarchy-file-search watch)}"
+
+  if [[ -n $report ]]; then
+    printf '%s\n' "$report"
+  fi
+}
+
+cmd_folders() {
+  local folder found=""
+  while IFS= read -r folder; do
+    printf '%s\n' "$folder"
+    found=1
+  done < <(proposed_folders)
+  [[ -n $found ]] || printf 'Nothing to propose: no Documents, Desktop or Downloads directory exists.\n' >&2
+}
+
+cmd_enable() {
+  omarchy-toggle "$TOGGLE" on
+  printf 'File search is on: the launcher offers its files as you type.\n'
+  if [[ ! -f $LUMEN_DB ]]; then
+    printf 'There is no index yet: omarchy-file-search build\n'
+  fi
+}
+
+cmd_disable() {
+  omarchy-toggle "$TOGGLE" off
+  printf 'File search is off. The index is kept; omarchy-file-search remove-index deletes it.\n'
+}
+
+cmd_build() {
+  has_worker || fail "lumen-search is not installed; nothing can build an index"
+  "$LUMEN_BIN" index "$@"
+}
+
+cmd_watch() {
+  systemctl --user enable --now "$WATCH_UNIT"
+  printf 'The index is kept up to date in the background.\n'
+}
+
+cmd_remove_index() {
+  local answer
+  if [[ ${1:-} != "--yes" ]]; then
+    printf 'Delete the file index at %s, and every excerpt stored with it? [y/N] ' "$LUMEN_DB"
+    read -r answer || answer=""
+    case $answer in
+      y | Y | yes | YES) ;;
+      *) printf 'Nothing was deleted.\n'; exit 130 ;;
+    esac
+  fi
+
+  # The database, and the two files SQLite keeps beside it: leaving those
+  # behind would resurrect a partial index on the next build.
+  rm -f -- "$LUMEN_DB" "$LUMEN_DB-wal" "$LUMEN_DB-shm"
+  printf 'The file index is gone. Build it again with omarchy-file-search build.\n'
+}
+
+# The guided path the launcher's own setup row opens in a terminal: what would
+# be indexed, then the two questions that make file search useful.
+cmd_setup() {
+  has_worker || fail "lumen-search is not installed; install it first, then run this again"
+
+  printf '\nOmarchy file search\n'
+  printf 'Finds your own files as you type in the launcher, without leaving the machine.\n\n'
+
+  local folders
+  folders=$(proposed_folders)
+  if [[ -n $folders ]]; then
+    printf 'A first index covers the folders you keep your own work in:\n'
+    while IFS= read -r folder; do printf '  %s\n' "$folder"; done <<<"$folders"
+  else
+    printf 'A first index covers your Documents, Desktop and Downloads folders.\n'
+  fi
+  printf '\nNothing leaves this machine and no file is copied: the index is a\nstore of its own, and the excerpts it keeps are for the preview.\n\n'
+
+  local answer
+  if [[ ${1:-} != "--yes" ]]; then
+    printf 'Build the index now? It runs once, and can take a few minutes. [Y/n] '
+    read -r answer || answer=""
+    case $answer in
+      n | N | no | NO) printf 'Skipped. Build it later with omarchy-file-search build.\n'; exit 0 ;;
+    esac
+  fi
+
+  cmd_build
+  omarchy-toggle "$TOGGLE" on
+
+  if [[ ${1:-} != "--yes" ]]; then
+    printf 'Keep the index up to date as files change? [Y/n] '
+    read -r answer || answer=""
+    case $answer in
+      n | N | no | NO) printf 'Skipped. Start it later with omarchy-file-search watch.\n'; exit 0 ;;
+    esac
+  fi
+
+  cmd_watch 2>/dev/null || printf 'The watcher unit is not installed; run omarchy-file-search watch after it is.\n'
+  printf '\nFile search is ready: open the launcher and type.\n'
+}
+
+case "${1:-status}" in
+  status) cmd_status ;;
+  enable) cmd_enable ;;
+  disable) cmd_disable ;;
+  build) shift || true; cmd_build "$@" ;;
+  watch) cmd_watch ;;
+  folders) cmd_folders ;;
+  remove-index) shift || true; cmd_remove_index "$@" ;;
+  setup) shift || true; cmd_setup "$@" ;;
+  -h | --help | help)
+    sed -n '3,12p' "$0" | sed 's/^# omarchy://; s/^# //'
+    ;;
+  *)
+    fail "unknown action: ${1:-} (status, enable, disable, build, watch, folders, remove-index, setup)"
+    ;;
+esac

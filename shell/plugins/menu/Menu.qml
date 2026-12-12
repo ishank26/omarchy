@@ -114,6 +114,22 @@ Item {
   property var providerQueue: []
   property int providerRevision: 0
 
+  // ------------------------------------------------------------ lumen-search
+  //
+  // The client for lumen-search -- Omarchy's optional local index of the user's
+  // files and passages -- is a component of its own, beside this file, because
+  // it is a protocol client rather than a menu: a worker process, two search
+  // lanes, request bookkeeping and a preview. It holds the IPC, the opt-in and
+  // the one path a Lumen row is acted on; this file keeps its own search, its
+  // rows and its keys, and asks that client for the extra section.
+  //
+  // Nothing in it costs anything while file search is off, which is the default.
+  LumenSearch {
+    id: lumenClient
+    host: root
+  }
+  readonly property var lumen: lumenClient
+
   // Shared application engine (entries, hidden filters, icons, launch,
   // removal), owned by the shell and also used by the standalone launcher.
   readonly property var appLibrary: root.shell ? root.shell.appLibrary : null
@@ -121,7 +137,13 @@ Item {
   property var deleteTarget: null
   onOpenedChanged: {
     heldModifiers = 0
-    if (!opened) { deleteConfirmOpen = false; deleteTarget = null }
+    if (opened) {
+      root.lumen.start()
+    } else {
+      deleteConfirmOpen = false
+      deleteTarget = null
+      root.lumen.stop()
+    }
   }
   // Bound to the central [menu] section in shell.toml via Commons.Color.qml.
   // Each color already includes its alpha companion (composed in the
@@ -151,11 +173,47 @@ Item {
   property bool searchDivider: false
   property int layoutSerial: 0
   readonly property var menuWidths: ({ "trigger.capture.screenrecord": 520, "appearance.font": 520, "update.kernel": 520, "setup.security.ssh": 360 })
-  property int cardWidth: Math.min(Style.space(root.dmenuActive ? root.dmenuWidth : (root.menuWidths[root.activeMenu] || 300)), panel.width - Style.gapsOut * 2)
-  property int visibleRowsHeight: root.dmenuActive ? dmenuRowListHeight(layoutSerial, filterText) : rowListHeight(layoutSerial, filterText, searchDivider)
+  // The list column keeps Omarchy's own width whether or not a preview is
+  // open, so opening one never reflows a single row: the card grows beside it.
+  readonly property int baseCardWidth: Math.min(Style.space(root.dmenuActive ? root.dmenuWidth : (root.menuWidths[root.activeMenu] || 300)), panel.width - Style.gapsOut * 2)
+  property int previewGap: Math.max(Style.space(12), Style.spacing.md)
+  // How a preview arranges itself on a screen this wide: beside the list where
+  // there is room for a pane worth reading, and over the list where there is
+  // not, so a narrow display never gets a card wider than it.
+  function previewLayout(screenWidth) {
+    var room = screenWidth - Style.gapsOut * 2 - root.baseCardWidth - root.previewGap
+    var inPlace = room < Style.space(160)
+    var pane = inPlace ? 0 : Math.min(Style.space(360), room)
+    return {
+      inPlace: inPlace,
+      pane: pane,
+      card: Math.min(root.baseCardWidth + (pane > 0 ? pane + root.previewGap : 0), screenWidth - Style.gapsOut * 2)
+    }
+  }
+  readonly property var previewLayoutNow: root.previewLayout(panel.width)
+  readonly property bool previewInPlace: root.lumen.previewOpen && root.previewLayoutNow.inPlace
+  readonly property int previewPaneWidth: root.lumen.previewOpen ? root.previewLayoutNow.pane : 0
+  property int cardWidth: Math.min(root.baseCardWidth + (root.previewPaneWidth > 0 ? root.previewPaneWidth + root.previewGap : 0), panel.width - Style.gapsOut * 2)
+  // The list column's own width and side, and the pane's. The list keeps the
+  // card's width whatever the pane does, so opening a preview never reflows a
+  // row; in a right-to-left language the pane takes the leading edge instead.
+  readonly property int mainColumnWidth: Math.max(Style.space(120), root.baseCardWidth - card.contentLeftInset - card.contentRightInset)
+  readonly property int mainColumnX: root.previewPaneWidth > 0 && Commons.I18n.rightToLeft ? root.previewPaneWidth + root.previewGap : 0
+  readonly property int previewPaneX: Commons.I18n.rightToLeft ? 0 : root.mainColumnWidth + root.previewGap
+  property int lumenHintHeight: Math.max(Style.space(22), Style.font.bodySmall + Style.spacing.md)
+  // Only the preview resizes the card under an animation. Every other width
+  // change — a submenu's own width, a dmenu width — stays the jump it always
+  // was, and a menu that never opens a preview never animates at all.
+  property bool cardWidthAnimated: false
+  property int listHeight: root.dmenuActive ? dmenuRowListHeight(layoutSerial, filterText) : rowListHeight(layoutSerial, filterText, searchDivider)
+  // The one-line keyboard hint under the list takes its space from the list,
+  // so the rows give up the line the footer needs instead of the card growing
+  // one: the card gains only the gap the footer sits in.
+  readonly property int lumenHintFooterHeight: root.lumen.footerVisible ? root.lumenHintHeight + root.contentSpacing : 0
+  property int visibleRowsHeight: Math.max(root.baseRowHeight, root.listHeight - root.lumenHintFooterHeight)
   property int cardHeight: root.dmenuActive
-    ? Math.min(contentMargin * 2 + headerHeight + (mode === "input" ? 0 : contentSpacing + visibleRowsHeight), panel.height - Style.gapsOut * 2)
-    : Math.min(contentMargin * 2 + headerHeight + contentSpacing + visibleRowsHeight, panel.height - Style.gapsOut * 2)
+    ? Math.min(Math.round(card.contentTopInset + card.contentBottomInset) + headerHeight + (mode === "input" ? 0 : contentSpacing + visibleRowsHeight), panel.height - Style.gapsOut * 2)
+    : Math.min(Math.round(card.contentTopInset + card.contentBottomInset) + headerHeight + contentSpacing + visibleRowsHeight + root.lumenHintFooterHeight, panel.height - Style.gapsOut * 2)
 
   function finishRequest(selection) {
     if (!root.requestActive || !root.doneFile) {
@@ -193,6 +251,13 @@ Item {
     Util.execDetached(command)
   }
 
+  // wl-copy takes the value as one argv element, so a filename can never become
+  // a second command and no shell is ever started for a copy.
+  function copyText(value) {
+    var text = String(value || "")
+    if (!text) return
+    Quickshell.execDetached(["wl-copy", "--type", "text/plain", "--", text])
+  }
   function isSnapshotRow(itemId) {
     var entry = root.item(itemId)
     return !!(entry && entry.snapshotTitle)
@@ -249,6 +314,10 @@ Item {
       var row = rows[i]
       if (i > 0) total += root.rowSpacing
       if (row.section === "drilldown" && previousSection !== "drilldown") total += root.dividerHeight
+      // A hairline for the Lumen section too, wherever it starts: below the
+      // drilldown block when the menu found deeper rows, or first when it
+      // found nothing of its own.
+      else if (row.section === "lumen" && previousSection !== "lumen") total += root.dividerHeight
       total += root.rowHeightForDetail(row.itemId, row.detail)
       previousSection = row.section
       totals.push(total)
@@ -647,6 +716,18 @@ Item {
     return MenuModel.displayRow(root.items, root.itemOrder, root.checkedResults, root.disabledResults, entry, detail, score, section)
   }
 
+  function focusedRow() {
+    if (root.dmenuActive || !root.cursorActive) return null
+    if (root.selectedIndex < 0 || root.selectedIndex >= root.displayRows.length) return null
+    return root.displayRows[root.selectedIndex]
+  }
+
+  // Ctrl+Shift+C on whatever holds the cursor: a Lumen hit's copy value, and
+  // nothing anywhere else.
+  function copyRowText(row) {
+    if (!row || row.kind !== "lumen") return false
+    return root.lumen.copyRow(row)
+  }
   function rowSelectable(index) {
     if (index < 0 || index >= displayModel.count) return false
     return !displayModel.get(index).disabled
@@ -773,17 +854,22 @@ Item {
     if (query) {
       var currentRows = []
       var drilldownRows = []
+      // "/" first is the user asking for files rather than the menu, so the
+      // rows the menu would have offered step out of the way entirely.
+      var filesOnly = root.lumen.filesOnly
 
-      for (var i = 0; i < root.itemOrder.length; i++) {
-        var entry = root.item(root.itemOrder[i])
-        if (!entry || entry.id === "root") continue
-        if (!root.isDescendantOf(entry.id, active)) continue
-        if (!root.matchesQuery(entry, query)) continue
+      if (!filesOnly) {
+        for (var i = 0; i < root.itemOrder.length; i++) {
+          var entry = root.item(root.itemOrder[i])
+          if (!entry || entry.id === "root") continue
+          if (!root.isDescendantOf(entry.id, active)) continue
+          if (!root.matchesQuery(entry, query)) continue
 
-        var detail = root.isSnapshotRow(entry.id) && entry.description ? entry.description : root.parentPathFor(entry.id)
-        var row = root.displayRow(entry, detail, root.searchScore(entry, query))
-        if (entry.parent === active) currentRows.push(row)
-        else drilldownRows.push(row)
+          var detail = root.isSnapshotRow(entry.id) && entry.description ? entry.description : root.parentPathFor(entry.id)
+          var row = root.displayRow(entry, detail, root.searchScore(entry, query))
+          if (entry.parent === active) currentRows.push(row)
+          else drilldownRows.push(row)
+        }
       }
 
       var searchSort = function(a, b) {
@@ -798,6 +884,10 @@ Item {
         for (var d = 0; d < drilldownRows.length; d++) drilldownRows[d].section = "drilldown"
       }
       rows = currentRows.concat(drilldownRows)
+      // What lumen-search found sits below the menu's own answers, behind the
+      // hairline its lumen section draws.
+      var lumenRows = root.lumen.displayRows("")
+      if (lumenRows.length > 0) rows = rows.concat(lumenRows)
     } else {
       // A Alt stand-in shows in place of its row, never beside it.
       var altVariants = MenuModel.altVariantIds(root.items, root.itemOrder)
@@ -831,6 +921,7 @@ Item {
     layoutSerial += 1
 
     root.settleCursor()
+    root.lumen.syncPreview()
 
     Qt.callLater(function() {
       if (displayModel.count > 0) root.revealCursor()
@@ -869,6 +960,7 @@ Item {
 
     cursorActive = true
     selectedIndex = target
+    root.lumen.syncPreview()
     revealCursor()
   }
 
@@ -879,11 +971,17 @@ Item {
     root.cursorActive = root.mode !== "input"
     root.disarmPointer()
     if (!root.dmenuActive && root.filterText.trim()) root.loadProvidersForSearch()
+    // The new query invalidates every hit, every request still in flight and
+    // the preview before the list is rebuilt from them: a row from the query
+    // the user has left must not be redrawn under the one they are typing.
+    root.lumen.beginQuery(root.filterText)
     root.rebuildDisplay()
+    root.lumen.refresh(root.filterText)
   }
 
   function setActiveMenu(id, pushHistory, fromPointer) {
     panel.freezeCardTop()
+    root.cardWidthAnimated = false
     if (!root.item(id)) id = "root"
     if (pushHistory && id !== root.activeMenu) root.navStack = root.navStack.concat([root.activeMenu])
     root.activeMenu = id
@@ -955,6 +1053,12 @@ Item {
     if (!root.rowSelectable(index)) return
 
     var row = displayModel.get(index)
+    // A Lumen row goes through the client's single activation path, whichever
+    // way it was chosen: Enter, a click, or either with Ctrl held.
+    if (row.kind === "lumen") {
+      root.lumen.activate(row, root.heldModifiers)
+      return
+    }
     if (row.kind === "menu" || row.kind === "link") {
       root.setActiveMenu(row.target || row.itemId, true, fromPointer)
     } else if (row.kind === "app") {
@@ -1038,6 +1142,7 @@ Item {
   function openExistingMenu(initialMenu) {
     requestSerial += 1
     mode = "menu"
+    root.cardWidthAnimated = false
     requestActive = false
     selectionFile = ""
     doneFile = ""
@@ -1061,6 +1166,7 @@ Item {
 
   function openDmenu(payload) {
     requestSerial += 1
+    root.cardWidthAnimated = false
     mode = payload.mode === "input" ? "input" : "select"
     dmenuPrompt = String(payload.prompt || (mode === "input" ? Commons.I18n.t("menu.inputPrompt") : Commons.I18n.t("menu.selectPrompt")))
     dmenuOptions = Array.isArray(payload.options) ? payload.options : []
@@ -1107,6 +1213,7 @@ Item {
 
   function openKeybindings() {
     requestSerial += 1
+    root.cardWidthAnimated = false
     mode = "keybindings"
     dmenuPrompt = root.keybindingsTitle()
     dmenuOptions = root.keybindingsOptions
@@ -1183,6 +1290,17 @@ Item {
     if (!root.rowSelectable(index)) return
     root.cursorActive = true
     root.selectedIndex = index
+    root.lumen.syncPreview()
+  }
+
+  // The widening is a one-off: once the preview's own 180ms has run, the card
+  // is a plain card again, so a later width change — a submenu, a dmenu — is
+  // the jump it always was instead of riding the preview's animation flag.
+  Timer {
+    id: cardWidthAnimation
+    interval: Style.duration(180)
+    repeat: false
+    onTriggered: root.cardWidthAnimated = false
   }
 
   Process {
@@ -1519,6 +1637,14 @@ Item {
       borderSpec: root.borderSpec
       padding: root.contentMargin
 
+      // The card widens beside the list instead of reflowing it: the list keeps
+      // Omarchy's own width while the preview opens under its own 180ms, and
+      // only a list that changed its own height moves at all.
+      clip: true
+      Behavior on width {
+        NumberAnimation { duration: root.cardWidthAnimated ? Style.duration(180) : 0; easing.bezierCurve: Style.easeOut }
+      }
+
       MouseArea {
         anchors.fill: parent
         acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.BackButton
@@ -1557,9 +1683,19 @@ Item {
             root.requestDeleteSelected()
             event.accepted = true
           } else if (event.key === Qt.Key_Escape) {
-            if (root.filterText) root.setFilter("")
+            // A preview is the outermost thing Escape can put away.
+            if (root.lumen.previewOpen) root.lumen.closePreview()
+            else if (root.filterText) root.setFilter("")
             else root.cancel()
             event.accepted = true
+          } else if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) {
+            // Swallowed either way: Tab must never walk the focus off the
+            // search line and leave the menu unresponsive.
+            root.lumen.togglePreview()
+            event.accepted = true
+          } else if (event.key === Qt.Key_C && (event.modifiers & Qt.ControlModifier) && (event.modifiers & Qt.ShiftModifier)) {
+            // Copy: a file hit's path or a hit's own copy value.
+            if (root.copyRowText(root.focusedRow())) event.accepted = true
           } else if (Util.editsFilter(event, root.filterText)) {
             root.setFilter(Util.editedFilter(event, root.filterText))
             event.accepted = true
@@ -1582,7 +1718,12 @@ Item {
             if (root.dmenuActive) {
               if (root.mode === "input") root.applyDmenuSelection(root.filterText)
               else if (displayModel.count > 0) root.activateIndex(root.cursorActive ? root.selectedIndex : 0)
-            } else if (root.cursorActive) root.activateIndex(root.selectedIndex)
+            } else if (root.cursorActive) {
+              // One entry for every row, Lumen rows included: Enter opens,
+              // Ctrl+Enter reveals in Folio, and the row that is chosen is the
+              // row the list has, not a copy of the hit behind it.
+              root.activateIndex(root.selectedIndex)
+            }
             else root.settleCursor()
             event.accepted = true
           }
@@ -1608,12 +1749,19 @@ Item {
         }
       }
 
-      Column {
+      Item {
+        id: contentArea
         anchors.fill: parent
         anchors.topMargin: card.contentTopInset
         anchors.rightMargin: card.contentRightInset
         anchors.bottomMargin: card.contentBottomInset
         anchors.leftMargin: card.contentLeftInset
+
+      Column {
+        id: mainColumn
+        x: root.mainColumnX
+        width: root.mainColumnWidth
+        height: parent.height
         spacing: root.contentSpacing
 
         Rectangle {
@@ -1673,6 +1821,7 @@ Item {
 
           ListView {
             id: resultList
+            objectName: "resultList"
             anchors.fill: parent
             model: displayModel
             clip: true
@@ -1690,12 +1839,30 @@ Item {
             section.delegate: Item {
               required property string section
 
+              // A hairline opens a block of rows that came from somewhere else:
+              // a deeper submenu for a search hit, or lumen-search's own list.
+              readonly property bool ruled: section === "drilldown" || section === "lumen"
+
               width: ListView.view.width
-              height: section === "drilldown" ? root.dividerHeight : 0
-              visible: section === "drilldown"
+              height: ruled ? root.dividerHeight : 0
+              visible: ruled
+
+              Text {
+                id: sectionCaption
+                textFormat: Text.PlainText
+                visible: section === "lumen"
+                anchors.left: parent.left
+                anchors.leftMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                text: Commons.I18n.t("menu.lumenSection")
+                color: root.foreground
+                opacity: 0.65
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
 
               Rectangle {
-                anchors.left: parent.left
+                anchors.left: sectionCaption.visible ? sectionCaption.right : parent.left
                 anchors.leftMargin: Style.space(4)
                 anchors.right: parent.right
                 anchors.rightMargin: Style.space(4)
@@ -1725,6 +1892,13 @@ Item {
               readonly property bool hasCursor: root.cursorActive && row.index === root.selectedIndex
               readonly property bool isApp: row.kind === "app"
               readonly property bool hasIcon: row.icon.length > 0 || row.isApp
+              // The hit behind a Lumen row, empty on every other row. The
+              // extra fields stay out of the model's roles: the row carries
+              // only what lists need, and the hit is looked up by the item it
+              // stands for — never by its position, which a reply landing
+              // mid-list would renumber.
+              readonly property var lumenHit: row.kind === "lumen" ? root.lumen.hitFor(row.itemId) : null
+              readonly property bool isLumen: row.lumenHit !== null
 
               width: ListView.view.width
               height: root.rowHeightForDetail(row.itemId, row.detail)
@@ -1808,6 +1982,7 @@ Item {
 
                 Text {
                   id: labelText
+                  objectName: "rowLabel"
                   textFormat: Text.PlainText
                   width: parent.width
                   text: row.altVariant ? root.labelFor(row.altVariant) : row.label
@@ -1824,21 +1999,29 @@ Item {
                   // A parent path's separator points along the reading direction.
                   text: Commons.I18n.rightToLeft && row.kind !== "dmenu" ? row.detail.replace(/ › /g, " ‹ ") : row.detail
                   visible: root.showsDetail(row.itemId, row.detail)
-                  color: root.foreground
-                  opacity: root.isSnapshotRow(row.itemId) ? 0.85 : 0.52
+                  // The selected row's caption follows the row's own text colour
+                  // rather than the card's: on a light theme, dark caption text
+                  // on the selection is 2.4:1 and unreadable.
+                  color: row.hasCursor ? root.selectedText : root.foreground
+                  opacity: row.hasCursor ? 0.85 : (root.isSnapshotRow(row.itemId) ? 0.85 : 0.52)
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.bodySmall
                   elide: Text.ElideRight
                 }
               }
 
+              // A Lumen row's filename gets the first line to itself: the
+              // directory it lives in is its second line, and how the worker
+              // matched it (fts5, semantic, name) is a protocol token that
+              // belongs in the preview pane's header, not here where it would
+              // take a third of the line.
               Row {
                 id: trail
                 width: Style.space(14)
                 anchors.right: parent.right
                 anchors.rightMargin: root.rowReservedBorderRight + Style.space(8)
                 y: contentColumn.y + labelText.y + (labelText.height - height) / 2
-                spacing: 0
+                spacing: Style.space(6)
 
                 Text {
                   textFormat: Text.PlainText
@@ -1952,8 +2135,13 @@ Item {
             }
 
             Text {
+              objectName: "noMatchesText"
               textFormat: Text.PlainText
-              text: root.filterText ? Commons.I18n.t("common.noMatchesFor").arg(root.filterText) : Commons.I18n.t("menu.nothingHere")
+              // A files-only query that found no file says so in its own words:
+              // "no matches for /roof" would name a menu it never searched.
+              text: root.lumen.filesOnly
+                ? Commons.I18n.t("menu.lumenNoFiles")
+                : (root.filterText ? Commons.I18n.t("common.noMatchesFor").arg(root.filterText) : Commons.I18n.t("menu.nothingHere"))
               color: root.foreground
               opacity: 0.7
               font.family: root.fontFamily
@@ -1964,10 +2152,44 @@ Item {
           }
         }
 
+        // The keys a Lumen row answers to, on the one line they need, and only
+        // while such a row holds the cursor — or the reason the worker refused
+        // the last thing asked of it, which is worth the same line. The list
+        // gives up this line's height, so the card never grows for either.
         Item {
+          objectName: "lumenHintFooter"
           width: parent.width
-          height: 0
+          height: root.lumen.footerVisible ? root.lumenHintHeight : 0
+          visible: root.lumen.footerVisible
+
+          Text {
+            objectName: "lumenHintText"
+            textFormat: Text.PlainText
+            anchors.fill: parent
+            verticalAlignment: Text.AlignVCenter
+            text: root.lumen.footerText
+            color: root.lumen.errorNotice.length > 0 ? root.selectedText : root.foreground
+            opacity: root.lumen.errorNotice.length > 0 ? 1 : 0.78
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            elide: Text.ElideRight
+            horizontalAlignment: Commons.I18n.rightToLeft ? Text.AlignRight : Text.AlignLeft
+          }
         }
+      }
+
+      // The Tab preview, drawn by the pane's own component. It rides on the
+      // trailing edge in either direction, and opens over the list instead
+      // when a display is too narrow for both.
+      LumenPreviewPane {
+        id: previewPane
+        menu: root
+        lumen: root.lumen
+        x: root.previewInPlace ? root.mainColumnX : root.previewPaneX
+        width: root.previewInPlace ? root.mainColumnWidth : root.previewPaneWidth
+        height: parent.height
+        visible: root.lumen.previewOpen
+      }
       }
     }
   }
